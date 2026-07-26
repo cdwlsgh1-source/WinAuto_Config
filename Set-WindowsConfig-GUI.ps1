@@ -116,14 +116,37 @@ $TimeoutOptions = @(
     [PSCustomObject]@{ Label = "1 시간";  Minutes = 60 }
 )
 
-$PowerPlans = @(
-    [PSCustomObject]@{ Name = "Balanced";         Guid = "381B4222-F694-41F0-9685-FF5BB260DF2E" }
-    [PSCustomObject]@{ Name = "High performance";  Guid = "8C5E7FDA-E8BF-4A96-9A85-A6E23A8C635C" }
+$FallbackPowerPlans = @(
+    [PSCustomObject]@{ Name = "Balanced";         Guid = "381B4222-F694-41F0-9685-FF5BB260DF2E"; IsActive = $false }
+    [PSCustomObject]@{ Name = "High performance";  Guid = "8C5E7FDA-E8BF-4A96-9A85-A6E23A8C635C"; IsActive = $false }
 )
 
 function Invoke-PowerCfg([string[]]$CfgArgs) {
     $out = & powercfg.exe @CfgArgs 2>&1
     return [PSCustomObject]@{ Output = ($out -join "`n"); ExitCode = $LASTEXITCODE }
+}
+
+function Get-PowerPlanList {
+    # powercfg /list 출력 예: "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced) *"
+    try {
+        $r = Invoke-PowerCfg @("/list")
+        if ($r.ExitCode -ne 0 -or -not $r.Output) { return @() }
+        $plans = @()
+        foreach ($line in ($r.Output -split "`n")) {
+            if ($line -match "GUID:\s*([0-9a-fA-F-]{36})\s*\(([^)]+)\)\s*(\*)?") {
+                $plans += [PSCustomObject]@{ Name = $Matches[2].Trim(); Guid = $Matches[1].ToUpper(); IsActive = [bool]$Matches[3] }
+            }
+        }
+        return $plans
+    }
+    catch { return @() }
+}
+
+$script:PowerPlanFallbackUsed = $false
+$PowerPlans = Get-PowerPlanList
+if (-not $PowerPlans -or $PowerPlans.Count -eq 0) {
+    $PowerPlans = $FallbackPowerPlans
+    $script:PowerPlanFallbackUsed = $true
 }
 
 function Format-SecondsLabel($Seconds) {
@@ -212,6 +235,11 @@ function Get-NicList {
             $a = $_
             $ip = try { Get-NetIPConfiguration -InterfaceIndex $a.ifIndex -EA SilentlyContinue } catch { $null }
             $dhcp = try { (Get-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -EA SilentlyContinue).Dhcp } catch { "-" }
+            $subnetMask = "-"
+            try {
+                $ipInfo = Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -EA SilentlyContinue | Select-Object -First 1
+                if ($ipInfo -and $ipInfo.PrefixLength) { $subnetMask = ConvertTo-SubnetMask $ipInfo.PrefixLength }
+            } catch {}
             [PSCustomObject]@{
                 IfIndex    = $a.ifIndex
                 Name       = $a.Name
@@ -222,6 +250,7 @@ function Get-NicList {
                 Dhcp       = if ($dhcp) { $dhcp } else { "-" }
                 IPv4       = if ($ip -and $ip.IPv4Address)         { $ip.IPv4Address.IPAddress -join ", " }         else { "-" }
                 Gateway    = if ($ip -and $ip.IPv4DefaultGateway)  { $ip.IPv4DefaultGateway.NextHop -join ", " }    else { "-" }
+                SubnetMask = $subnetMask
             }
         }
     }
@@ -234,6 +263,12 @@ function ConvertTo-Prefix([string]$Mask) {
         return (($b | ForEach-Object { [Convert]::ToString($_, 2) }) -join "").ToCharArray() | Where-Object { $_ -eq '1' } | Measure-Object | Select-Object -ExpandProperty Count
     }
     catch { return 24 }
+}
+
+function ConvertTo-SubnetMask([int]$PrefixLength) {
+    if ($PrefixLength -lt 0 -or $PrefixLength -gt 32) { return "-" }
+    $bits = ("1" * $PrefixLength).PadRight(32,"0")
+    return (0..3 | ForEach-Object { [Convert]::ToInt32($bits.Substring($_*8,8),2) }) -join "."
 }
 
 # Placeholder 헬퍼 (PlaceholderText는 .NET 6+ 전용 → GotFocus/LostFocus 방식)
@@ -278,6 +313,7 @@ $tRegion = New-Tab "Region"
 $tUac    = New-Tab "UAC"
 $tNet    = New-Tab "Network"
 $tPc     = New-Tab "PC Name / Domain"
+$tScr    = New-Tab "Screen Saver"
 
 # ============================================================
 # ==================== Tab 1: Power Option ====================
@@ -290,7 +326,7 @@ $tPower.Controls.Add((New-StatusLabel 15 15 600 "Sleep / Turn off display 값을
 $grpSel = New-Object System.Windows.Forms.GroupBox
 $grpSel.Text     = "설정 값 선택"
 $grpSel.Location = New-Object System.Drawing.Point(15, 45)
-$grpSel.Size     = New-Object System.Drawing.Size(600, 135)
+$grpSel.Size     = New-Object System.Drawing.Size(600, 185)
 $tPower.Controls.Add($grpSel)
 
 $grpSel.Controls.Add((New-StatusLabel 15 28 155 "Sleep after (절전 모드)"))
@@ -312,28 +348,19 @@ $cmbDisp.SelectedIndex = 0
 $grpSel.Controls.Add($cmbDisp)
 
 $grpSel.Controls.Add((New-StatusLabel 15 100 155 "적용할 전원 계획" $true))
-$chkBalanced = New-Object System.Windows.Forms.CheckBox
-$chkBalanced.Text     = "Balanced"
-$chkBalanced.Location = New-Object System.Drawing.Point(175, 97)
-$chkBalanced.Size     = New-Object System.Drawing.Size(140, 22)
-$chkBalanced.Checked  = $true
-$grpSel.Controls.Add($chkBalanced)
-
-$chkHiPerf = New-Object System.Windows.Forms.CheckBox
-$chkHiPerf.Text     = "High performance"
-$chkHiPerf.Location = New-Object System.Drawing.Point(325, 97)
-$chkHiPerf.Size     = New-Object System.Drawing.Size(160, 22)
-$chkHiPerf.Checked  = $true
-$grpSel.Controls.Add($chkHiPerf)
-
-$planCheckMap = @{
-    "381B4222-F694-41F0-9685-FF5BB260DF2E" = $chkBalanced
-    "8C5E7FDA-E8BF-4A96-9A85-A6E23A8C635C" = $chkHiPerf
+$clbPlans = New-Object System.Windows.Forms.CheckedListBox
+$clbPlans.Location     = New-Object System.Drawing.Point(175, 97)
+$clbPlans.Size         = New-Object System.Drawing.Size(410, 70)
+$clbPlans.CheckOnClick = $true
+foreach ($plan in $PowerPlans) {
+    $label = if ($plan.IsActive) { "$($plan.Name) (현재 활성)" } else { $plan.Name }
+    [void]$clbPlans.Items.Add($label, $true)
 }
+$grpSel.Controls.Add($clbPlans)
 
 # -- 전원 계획별 현재 값 표시 --
 $powerLabels = @{}
-$yPos = 195
+$yPos = 245
 foreach ($plan in $PowerPlans) {
     $grp = New-Object System.Windows.Forms.GroupBox
     $grp.Text     = $plan.Name
@@ -421,7 +448,10 @@ $btnPwrApply.Add_Click({
     $sleepSec = $sleepMin * 60
     $dispSec  = $dispMin  * 60
 
-    $targets = $PowerPlans | Where-Object { $planCheckMap[$_.Guid].Checked }
+    $targets = @()
+    for ($i = 0; $i -lt $PowerPlans.Count; $i++) {
+        if ($clbPlans.GetItemChecked($i)) { $targets += $PowerPlans[$i] }
+    }
     if (-not $targets -or $targets.Count -eq 0) {
         $lblPwrResult.Text     = "실패: 적용할 전원 계획을 선택하세요."
         $lblPwrResult.ForeColor = $CLR_FAIL
@@ -479,9 +509,9 @@ $btnPwrApply.Add_Click({
 # ==================== Tab 2: Region ==========================
 # ============================================================
 
-function New-RegionGroup($parent, $title, $y) {
+function New-RegionGroup($parent, $title, $y, $h = 90) {
     $g = New-Object System.Windows.Forms.GroupBox
-    $g.Text = $title; $g.Location = New-Object System.Drawing.Point(15, $y); $g.Size = New-Object System.Drawing.Size(580, 90)
+    $g.Text = $title; $g.Location = New-Object System.Drawing.Point(15, $y); $g.Size = New-Object System.Drawing.Size(580, $h)
     $parent.Controls.Add($g)
     return $g
 }
@@ -507,36 +537,50 @@ $grpLoc.Controls.Add((New-StatusLabel 15 57 80 "현재 값"))
 $lblLocCur = New-StatusLabel 100 57 465 "-"; $grpLoc.Controls.Add($lblLocCur)
 
 # Format(Culture)
-$grpFmt = New-RegionGroup $tRegion "Format (날짜/시간/통화 형식 - Region > Formats)" 215
+$grpFmt = New-RegionGroup $tRegion "Format (날짜/시간/통화 형식 - Region > Formats)" 215 115
 $grpFmt.Controls.Add((New-StatusLabel 15 25 80 "선택 값" $true))
 $cmbFmt = New-Object System.Windows.Forms.ComboBox
 $cmbFmt.Location = New-Object System.Drawing.Point(100, 22); $cmbFmt.Size = New-Object System.Drawing.Size(250, 24); $cmbFmt.DropDownStyle = "DropDownList"
 $FmtOptions | ForEach-Object { [void]$cmbFmt.Items.Add($_.Label) }
-$cmbFmt.SelectedIndex = [array]::IndexOf($FmtOptions.Label, "Korean (Korea)")
+$cmbFmt.SelectedIndex = [array]::IndexOf($FmtOptions.Label, "English (United States)")
 $grpFmt.Controls.Add($cmbFmt)
 $grpFmt.Controls.Add((New-StatusLabel 15 57 80 "현재 값"))
 $lblFmtCur = New-StatusLabel 100 57 465 "-"; $grpFmt.Controls.Add($lblFmtCur)
-$lblFmtNote = New-StatusLabel 15 78 555 "※ Format 적용 후 화면에 안 보이면 [탐색기 재시작] 버튼을 눌러 즉시 확인하세요."
+$lblFmtNote = New-StatusLabel 15 85 555 "※ Format 적용 후 화면에 안 보이면 [탐색기 재시작] 버튼을 눌러 즉시 확인하세요."
 $lblFmtNote.ForeColor = [System.Drawing.Color]::DarkSlateGray
 $grpFmt.Controls.Add($lblFmtNote)
 
+# System Date/Time (Set-Date)
+$grpTime = New-RegionGroup $tRegion "System Date/Time (Set-Date)" 340
+$grpTime.Controls.Add((New-StatusLabel 15 25 80 "선택 값" $true))
+$dtpTime = New-Object System.Windows.Forms.DateTimePicker
+$dtpTime.Location     = New-Object System.Drawing.Point(100, 22)
+$dtpTime.Size         = New-Object System.Drawing.Size(220, 24)
+$dtpTime.Format       = "Custom"
+$dtpTime.CustomFormat = "yyyy-MM-dd HH:mm:ss"
+$dtpTime.ShowUpDown   = $true
+$dtpTime.Value        = Get-Date
+$grpTime.Controls.Add($dtpTime)
+$grpTime.Controls.Add((New-StatusLabel 15 57 80 "현재 값"))
+$lblTimeCur = New-StatusLabel 100 57 465 "-"; $grpTime.Controls.Add($lblTimeCur)
+
 # 결과/버튼/로그
 $lblRegResult = New-Object System.Windows.Forms.Label
-$lblRegResult.Location = New-Object System.Drawing.Point(15, 315); $lblRegResult.Size = New-Object System.Drawing.Size(580, 28)
+$lblRegResult.Location = New-Object System.Drawing.Point(15, 440); $lblRegResult.Size = New-Object System.Drawing.Size(580, 28)
 $lblRegResult.Font = New-Object System.Drawing.Font("맑은 고딕", 10, [System.Drawing.FontStyle]::Bold)
 $lblRegResult.Text = "값을 선택한 뒤 [설정 적용]을 누르세요."; $lblRegResult.ForeColor = $CLR_NEUTRAL
 $tRegion.Controls.Add($lblRegResult)
 
-$btnRegApply   = New-ApplyButton 15  350 190 "설정 적용"
-$btnRegRefresh  = New-Object System.Windows.Forms.Button; $btnRegRefresh.Text="현재 상태 새로고침"; $btnRegRefresh.Location=New-Object System.Drawing.Point(210,350); $btnRegRefresh.Size=New-Object System.Drawing.Size(140,38)
-$btnRegCpl      = New-Object System.Windows.Forms.Button; $btnRegCpl.Text="설정 보기"; $btnRegCpl.Location=New-Object System.Drawing.Point(355,350); $btnRegCpl.Size=New-Object System.Drawing.Size(140,38)
-$btnRegExplorer = New-Object System.Windows.Forms.Button; $btnRegExplorer.Text="탐색기 재시작"; $btnRegExplorer.Location=New-Object System.Drawing.Point(500,350); $btnRegExplorer.Size=New-Object System.Drawing.Size(95,38)
+$btnRegApply   = New-ApplyButton 15  475 190 "설정 적용"
+$btnRegRefresh  = New-Object System.Windows.Forms.Button; $btnRegRefresh.Text="현재 상태 새로고침"; $btnRegRefresh.Location=New-Object System.Drawing.Point(210,475); $btnRegRefresh.Size=New-Object System.Drawing.Size(140,38)
+$btnRegCpl      = New-Object System.Windows.Forms.Button; $btnRegCpl.Text="설정 보기"; $btnRegCpl.Location=New-Object System.Drawing.Point(355,475); $btnRegCpl.Size=New-Object System.Drawing.Size(140,38)
+$btnRegExplorer = New-Object System.Windows.Forms.Button; $btnRegExplorer.Text="탐색기 재시작"; $btnRegExplorer.Location=New-Object System.Drawing.Point(500,475); $btnRegExplorer.Size=New-Object System.Drawing.Size(95,38)
 $btnRegExplorer.Font = New-Object System.Drawing.Font("맑은 고딕", 8)
 $tRegion.Controls.Add($btnRegApply); $tRegion.Controls.Add($btnRegRefresh)
 $tRegion.Controls.Add($btnRegCpl);  $tRegion.Controls.Add($btnRegExplorer)
 
 $grpRegLog = New-Object System.Windows.Forms.GroupBox
-$grpRegLog.Text = "실행 로그"; $grpRegLog.Location = New-Object System.Drawing.Point(15, 400); $grpRegLog.Size = New-Object System.Drawing.Size(580, 145)
+$grpRegLog.Text = "실행 로그"; $grpRegLog.Location = New-Object System.Drawing.Point(15, 525); $grpRegLog.Size = New-Object System.Drawing.Size(580, 145)
 $tRegion.Controls.Add($grpRegLog)
 $txtRegLog = New-LogBox 10 20 560 115
 $grpRegLog.Controls.Add($txtRegLog)
@@ -544,17 +588,19 @@ $grpRegLog.Controls.Add($txtRegLog)
 function Write-RegLog($msg, $lvl = "INFO") { Write-Log $txtRegLog $msg $lvl }
 
 function Update-RegionStatus {
-    $tz = Get-CurrentTz; $loc = Get-CurrentLoc; $fmt = Get-CurrentFmt
+    $tz = Get-CurrentTz; $loc = Get-CurrentLoc; $fmt = Get-CurrentFmt; $now = Get-Date
     $lblTzCur.Text  = if ($tz)  { $tz.Display }                       else { "확인 불가" }
     $lblLocCur.Text = if ($loc) { $loc.Name }                          else { "확인 불가" }
     $lblFmtCur.Text = if ($fmt) { "$($fmt.Display) ($($fmt.Name))" }   else { "확인 불가" }
-    $lblTzCur.ForeColor = $lblLocCur.ForeColor = $lblFmtCur.ForeColor = $CLR_CURRENT
-    Write-RegLog "조회: TZ=$($lblTzCur.Text) / Loc=$($lblLocCur.Text) / Fmt=$($lblFmtCur.Text)"
-    return [PSCustomObject]@{ Tz = $tz; Loc = $loc; Fmt = $fmt }
+    $lblTimeCur.Text = $now.ToString("yyyy-MM-dd HH:mm:ss")
+    $lblTzCur.ForeColor = $lblLocCur.ForeColor = $lblFmtCur.ForeColor = $lblTimeCur.ForeColor = $CLR_CURRENT
+    Write-RegLog "조회: TZ=$($lblTzCur.Text) / Loc=$($lblLocCur.Text) / Fmt=$($lblFmtCur.Text) / Time=$($lblTimeCur.Text)"
+    return [PSCustomObject]@{ Tz = $tz; Loc = $loc; Fmt = $fmt; Time = $now }
 }
 
 $btnRegRefresh.Add_Click({
     Write-RegLog "현재 상태를 새로고침합니다..."
+    $dtpTime.Value = Get-Date
     Update-RegionStatus | Out-Null
 })
 
@@ -582,12 +628,13 @@ $btnRegApply.Add_Click({
     $lblRegResult.ForeColor = [System.Drawing.Color]::DarkOrange
     $form.Refresh()
 
-    $selTz  = $TzOptions[$cmbTz.SelectedIndex]
-    $selLoc = $LocOptions[$cmbLoc.SelectedIndex]
-    $selFmt = $FmtOptions[$cmbFmt.SelectedIndex]
-    Write-RegLog "===== 적용 시작 (TZ=$($selTz.Label), Loc=$($selLoc.Label), Fmt=$($selFmt.Label)) ====="
+    $selTz   = $TzOptions[$cmbTz.SelectedIndex]
+    $selLoc  = $LocOptions[$cmbLoc.SelectedIndex]
+    $selFmt  = $FmtOptions[$cmbFmt.SelectedIndex]
+    $selTime = $dtpTime.Value
+    Write-RegLog "===== 적용 시작 (TZ=$($selTz.Label), Loc=$($selLoc.Label), Fmt=$($selFmt.Label), Time=$($selTime.ToString('yyyy-MM-dd HH:mm:ss'))) ====="
 
-    $tzOk=$false; $locOk=$false; $fmtOk=$false
+    $tzOk=$false; $locOk=$false; $fmtOk=$false; $timeOk=$false
     try { Set-TimeZone -Id $selTz.Id -ErrorAction Stop; Write-RegLog "Time Zone 적용 완료" }
     catch { Write-RegLog "Time Zone 실패: $_" "ERROR" }
 
@@ -598,25 +645,31 @@ $btnRegApply.Add_Click({
     try { Set-Culture -CultureInfo $selFmt.Locale -ErrorAction Stop; $fmtApplied=$true; Write-RegLog "Format 적용 완료 (완전 적용은 로그아웃 후 재로그인 필요)" }
     catch { Write-RegLog "Format 실패: $_" "ERROR" }
 
+    $timeApplied = $false
+    try { Set-Date -Date $selTime -ErrorAction Stop; $timeApplied = $true; Write-RegLog "날짜/시간 적용 완료" }
+    catch { Write-RegLog "날짜/시간 실패: $_" "ERROR" }
+
     $after = Update-RegionStatus
-    $tzOk  = $after.Tz  -and ($after.Tz.Id    -eq $selTz.Id)
-    $locOk = $after.Loc -and ($after.Loc.GeoId -eq $selLoc.GeoId)
-    $fmtOk = $fmtApplied -and $after.Fmt -and ($after.Fmt.Name -eq $selFmt.Locale)
+    $tzOk   = $after.Tz  -and ($after.Tz.Id    -eq $selTz.Id)
+    $locOk  = $after.Loc -and ($after.Loc.GeoId -eq $selLoc.GeoId)
+    $fmtOk  = $fmtApplied -and $after.Fmt -and ($after.Fmt.Name -eq $selFmt.Locale)
+    $timeOk = $timeApplied -and $after.Time -and ([Math]::Abs(($after.Time - $selTime).TotalSeconds) -le 5)
     if (-not $fmtOk -and $fmtApplied) { Write-RegLog "Format은 명령 성공 / 세션 재시작 후 반영됩니다." "WARN" }
 
-    $lblTzCur.ForeColor  = if ($tzOk)  { $CLR_SUCCESS } else { $CLR_FAIL }
-    $lblLocCur.ForeColor = if ($locOk) { $CLR_SUCCESS } else { $CLR_FAIL }
-    $lblFmtCur.ForeColor = if ($fmtOk) { $CLR_SUCCESS } else { $CLR_FAIL }
+    $lblTzCur.ForeColor   = if ($tzOk)   { $CLR_SUCCESS } else { $CLR_FAIL }
+    $lblLocCur.ForeColor  = if ($locOk)  { $CLR_SUCCESS } else { $CLR_FAIL }
+    $lblFmtCur.ForeColor  = if ($fmtOk)  { $CLR_SUCCESS } else { $CLR_FAIL }
+    $lblTimeCur.ForeColor = if ($timeOk) { $CLR_SUCCESS } else { $CLR_FAIL }
 
-    if ($tzOk -and $locOk -and $fmtOk) {
-        $lblRegResult.Text = "성공: TimeZone / Region / Format 모두 적용되었습니다."
+    if ($tzOk -and $locOk -and $fmtOk -and $timeOk) {
+        $lblRegResult.Text = "성공: TimeZone / Region / Format / 날짜·시간 모두 적용되었습니다."
         $lblRegResult.ForeColor = $CLR_SUCCESS
         Write-RegLog "전체 적용 성공" "SUCCESS"
     }
-    elseif ($tzOk -or $locOk -or $fmtOk) {
+    elseif ($tzOk -or $locOk -or $fmtOk -or $timeOk) {
         $lblRegResult.Text = "부분 성공: 일부 항목만 적용되었습니다. 로그를 확인하세요."
         $lblRegResult.ForeColor = [System.Drawing.Color]::DarkOrange
-        Write-RegLog "부분 성공 (TZ=$tzOk, Loc=$locOk, Fmt=$fmtOk)" "WARN"
+        Write-RegLog "부분 성공 (TZ=$tzOk, Loc=$locOk, Fmt=$fmtOk, Time=$timeOk)" "WARN"
     }
     else {
         $lblRegResult.Text = "실패: 적용되지 않았습니다. 로그를 확인하세요."
@@ -716,7 +769,7 @@ $lvNic.Location = New-Object System.Drawing.Point(15, 45); $lvNic.Size = New-Obj
 $lvNic.View = "Details"; $lvNic.FullRowSelect = $true; $lvNic.MultiSelect = $false
 $lvNic.GridLines = $true; $lvNic.HideSelection = $false
 $lvNic.Font = New-Object System.Drawing.Font("맑은 고딕", 8.5)
-@("어댑터 이름",100),("NIC 모델",165),("상태",50),("MAC",105),("DHCP",50),("IPv4",95),("Gateway",95),("Speed",90) | ForEach-Object { [void]$lvNic.Columns.Add($_[0],[int]$_[1]) }
+@("어댑터 이름",100),("NIC 모델",165),("IPv4",95),("SN",95),("Gateway",95),("Speed",90),("DHCP",50),("MAC",105),("상태",50) | ForEach-Object { [void]$lvNic.Columns.Add($_[0],[int]$_[1]) }
 $tNet.Controls.Add($lvNic)
 
 # ── ListView 컬럼 클릭 정렬 ──────────────────────────────────────────
@@ -856,7 +909,7 @@ function Update-NicList {
     if (-not $rows -or $rows.Count -eq 0) { Write-NetLog "NIC 없음" "WARN"; return }
     foreach ($r in $rows) {
         $item = New-Object System.Windows.Forms.ListViewItem($r.Name)
-        @($r.Model,[string]$r.Status,$r.MacAddress,[string]$r.Dhcp,$r.IPv4,$r.Gateway,[string]$r.LinkSpeed) | ForEach-Object { [void]$item.SubItems.Add($_) }
+        @($r.Model,$r.IPv4,$r.SubnetMask,$r.Gateway,[string]$r.LinkSpeed,[string]$r.Dhcp,$r.MacAddress,[string]$r.Status) | ForEach-Object { [void]$item.SubItems.Add($_) }
         if ($r.Status -eq "Up") { $item.ForeColor = [System.Drawing.Color]::DarkGreen }
         $item.Tag = $r; [void]$lvNic.Items.Add($item)
         Write-NetLog "[$($r.Name)] $($r.Status) / $($r.IPv4) / $($r.LinkSpeed)"
@@ -901,10 +954,7 @@ $lvNic.Add_SelectedIndexChanged({
     try {
         # 서브넷 마스크 조회 (PrefixLength → 마스크 변환)
         $ipInfo = Get-NetIPAddress -InterfaceIndex $r.IfIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($ipInfo -and $ipInfo.PrefixLength) {
-            $bits = ("1" * $ipInfo.PrefixLength).PadRight(32,"0")
-            $savedMask = (0..3 | ForEach-Object { [Convert]::ToInt32($bits.Substring($_*8,8),2) }) -join "."
-        }
+        if ($ipInfo -and $ipInfo.PrefixLength) { $savedMask = ConvertTo-SubnetMask $ipInfo.PrefixLength }
         # DNS 조회
         $dns = Get-DnsClientServerAddress -InterfaceIndex $r.IfIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
         if ($dns -and $dns.ServerAddresses.Count -gt 0) {
@@ -1035,7 +1085,7 @@ $grpPcRename.Controls.Add($txtPcName)
 $grpDomain = New-Object System.Windows.Forms.GroupBox
 $grpDomain.Text     = "도메인 / 워크그룹 설정"
 $grpDomain.Location = New-Object System.Drawing.Point(15, 180)
-$grpDomain.Size     = New-Object System.Drawing.Size(600, 110)
+$grpDomain.Size     = New-Object System.Drawing.Size(600, 130)
 $tPc.Controls.Add($grpDomain)
 
 $lblDomInfo1 = New-StatusLabel 15 20 570 "도메인 가입 / 탈퇴(워크그룹 복귀)는 Windows 기본 기능을 직접 사용합니다."
@@ -1055,23 +1105,23 @@ $grpDomain.Controls.Add($btnOpenDomainDlg)
 Set-Placeholder $txtPcName "예: SERVER-01"
 
 # 안내 / 결과 / 버튼 / 로그
-$lblDomNote = New-StatusLabel 15 300 600 "※ PC 이름 변경은 [설정 적용] 버튼을 사용하세요. 도메인 가입/탈퇴는 위 버튼을 사용하세요."
+$lblDomNote = New-StatusLabel 15 320 600 "※ PC 이름 변경은 [설정 적용] 버튼을 사용하세요. 도메인 가입/탈퇴는 위 버튼을 사용하세요."
 $lblDomNote.ForeColor = [System.Drawing.Color]::DarkSlateGray
 $tPc.Controls.Add($lblDomNote)
 
-$lblPcResult = New-StatusLabel 15 325 600 "PC 이름을 입력한 뒤 [설정 적용]을 누르세요."
+$lblPcResult = New-StatusLabel 15 352 600 "PC 이름을 입력한 뒤 [설정 적용]을 누르세요."
 $lblPcResult.Font      = New-Object System.Drawing.Font("맑은 고딕",10,[System.Drawing.FontStyle]::Bold)
 $lblPcResult.ForeColor = $CLR_NEUTRAL
 $tPc.Controls.Add($lblPcResult)
 
-$btnPcApply   = New-ApplyButton 15  360 190 "설정 적용 (PC 이름)"
+$btnPcApply   = New-ApplyButton 15  390 190 "설정 적용 (PC 이름)"
 $btnPcApply.Font = New-Object System.Drawing.Font("맑은 고딕",9,[System.Drawing.FontStyle]::Bold)
-$btnPcRefresh = New-Object System.Windows.Forms.Button; $btnPcRefresh.Text="현재 상태 새로고침"; $btnPcRefresh.Location=New-Object System.Drawing.Point(210,360); $btnPcRefresh.Size=New-Object System.Drawing.Size(195,38)
-$btnPcCpl     = New-Object System.Windows.Forms.Button; $btnPcCpl.Text="설정 보기"; $btnPcCpl.Location=New-Object System.Drawing.Point(410,360); $btnPcCpl.Size=New-Object System.Drawing.Size(195,38)
+$btnPcRefresh = New-Object System.Windows.Forms.Button; $btnPcRefresh.Text="현재 상태 새로고침"; $btnPcRefresh.Location=New-Object System.Drawing.Point(210,390); $btnPcRefresh.Size=New-Object System.Drawing.Size(195,38)
+$btnPcCpl     = New-Object System.Windows.Forms.Button; $btnPcCpl.Text="설정 보기"; $btnPcCpl.Location=New-Object System.Drawing.Point(410,390); $btnPcCpl.Size=New-Object System.Drawing.Size(195,38)
 $tPc.Controls.Add($btnPcApply); $tPc.Controls.Add($btnPcRefresh); $tPc.Controls.Add($btnPcCpl)
 
 $grpPcLog = New-Object System.Windows.Forms.GroupBox
-$grpPcLog.Text = "실행 로그"; $grpPcLog.Location = New-Object System.Drawing.Point(15,410); $grpPcLog.Size = New-Object System.Drawing.Size(600,150)
+$grpPcLog.Text = "실행 로그"; $grpPcLog.Location = New-Object System.Drawing.Point(15,438); $grpPcLog.Size = New-Object System.Drawing.Size(600,150)
 $tPc.Controls.Add($grpPcLog)
 $txtPcLog = New-LogBox 10 20 580 120
 $grpPcLog.Controls.Add($txtPcLog)
@@ -1198,6 +1248,203 @@ $btnPcApply.Add_Click({
 })
 
 # ============================================================
+# ==================== Tab 6: Screen Saver ====================
+# ============================================================
+$SCR_PATH = "HKCU:\Control Panel\Desktop"
+$ScrTimeoutOptions = $TimeoutOptions | Where-Object { $_.Minutes -gt 0 }
+
+$ScrTypeMap = @{
+    'scrnsave.scr'         = 'Blank (빈 화면)'
+    'Bubbles.scr'          = 'Bubbles (거품)'
+    'Mystify.scr'          = 'Mystify'
+    'Ribbons.scr'          = 'Ribbons'
+    'PhotoScreensaver.scr' = 'Photos (사진 슬라이드쇼)'
+    'ssText3d.scr'         = '3D Text'
+    'ssmarque.scr'         = 'Marquee (텍스트 이동)'
+    'ssmypics.scr'         = 'My Pictures Slideshow'
+}
+
+function Get-ScreenSaverList {
+    # System32의 .scr을 실시간 스캔 - 실제 PC에 존재하는 화면 보호기만 노출 (하드코딩 시 존재하지 않는 파일을 선택하게 되어 동작 안 함 버그 재현)
+    $sysDir = Join-Path $env:SystemRoot "System32"
+    try { $files = Get-ChildItem -Path $sysDir -Filter "*.scr" -File -ErrorAction Stop }
+    catch { return @() }
+    if (-not $files -or $files.Count -eq 0) { return @() }
+    $list = foreach ($f in $files) {
+        $label = $ScrTypeMap[$f.Name]
+        if (-not $label) { $label = [System.IO.Path]::GetFileNameWithoutExtension($f.Name) }
+        [PSCustomObject]@{ Label = $label; FileName = $f.Name; FullPath = $f.FullName }
+    }
+    return @($list | Sort-Object Label)
+}
+$ScrTypeOptions = Get-ScreenSaverList
+
+function Get-ScreenSaverInfo {
+    try {
+        $active  = (Get-ItemProperty $SCR_PATH "ScreenSaveActive"    -ErrorAction SilentlyContinue).ScreenSaveActive
+        $timeout = (Get-ItemProperty $SCR_PATH "ScreenSaveTimeOut"   -ErrorAction SilentlyContinue).ScreenSaveTimeOut
+        $secure  = (Get-ItemProperty $SCR_PATH "ScreenSaverIsSecure" -ErrorAction SilentlyContinue).ScreenSaverIsSecure
+        $scrPath = (Get-ItemProperty $SCR_PATH "SCRNSAVE.EXE"        -ErrorAction SilentlyContinue).'SCRNSAVE.EXE'
+        return [PSCustomObject]@{
+            Active  = if ($active)  { $active }       else { "0" }
+            Timeout = if ($timeout) { [int]$timeout } else { 0 }
+            Secure  = if ($secure)  { $secure }       else { "0" }
+            ScrPath = if ($scrPath) { $scrPath }      else { "" }
+        }
+    }
+    catch { return $null }
+}
+
+function Get-ScrTypeLabel($Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    $match = $ScrTypeOptions | Where-Object { $_.FullPath -eq $Path } | Select-Object -First 1
+    if ($match) { return $match.Label }
+    return [System.IO.Path]::GetFileName($Path)
+}
+
+$tScr.Controls.Add((New-StatusLabel 15 15 600 "화면 보호기 종류 / 사용 여부 / 대기 시간 / 재개 시 암호 요구를 설정합니다." $true))
+
+$grpScrSel = New-Object System.Windows.Forms.GroupBox
+$grpScrSel.Text = "설정 값 선택"; $grpScrSel.Location = New-Object System.Drawing.Point(15,45); $grpScrSel.Size = New-Object System.Drawing.Size(600,170)
+$tScr.Controls.Add($grpScrSel)
+
+$grpScrSel.Controls.Add((New-StatusLabel 15 25 150 "사용 여부"))
+$chkScrActive = New-Object System.Windows.Forms.CheckBox
+$chkScrActive.Text = "화면 보호기 사용"; $chkScrActive.Location = New-Object System.Drawing.Point(175,23); $chkScrActive.Size = New-Object System.Drawing.Size(200,24); $chkScrActive.Checked = $true
+$grpScrSel.Controls.Add($chkScrActive)
+
+$grpScrSel.Controls.Add((New-StatusLabel 15 60 150 "화면 보호기 종류"))
+$cmbScrType = New-Object System.Windows.Forms.ComboBox
+$cmbScrType.Location = New-Object System.Drawing.Point(175,57); $cmbScrType.Size = New-Object System.Drawing.Size(300,24); $cmbScrType.DropDownStyle = "DropDownList"
+if ($ScrTypeOptions.Count -gt 0) {
+    $ScrTypeOptions | ForEach-Object { [void]$cmbScrType.Items.Add($_.Label) }
+    $defaultIdx = [array]::IndexOf($ScrTypeOptions.FileName, 'Bubbles.scr')
+    if ($defaultIdx -lt 0) { $defaultIdx = 0 }
+    $cmbScrType.SelectedIndex = $defaultIdx
+}
+else {
+    [void]$cmbScrType.Items.Add("사용 가능한 화면 보호기 없음")
+    $cmbScrType.SelectedIndex = 0
+}
+$grpScrSel.Controls.Add($cmbScrType)
+
+$grpScrSel.Controls.Add((New-StatusLabel 15 95 150 "대기 시간"))
+$cmbScrTimeout = New-Object System.Windows.Forms.ComboBox
+$cmbScrTimeout.Location = New-Object System.Drawing.Point(175,92); $cmbScrTimeout.Size = New-Object System.Drawing.Size(150,24); $cmbScrTimeout.DropDownStyle = "DropDownList"
+$ScrTimeoutOptions | ForEach-Object { [void]$cmbScrTimeout.Items.Add($_.Label) }
+$cmbScrTimeout.SelectedIndex = [array]::IndexOf($ScrTimeoutOptions.Label, "10 분")
+$grpScrSel.Controls.Add($cmbScrTimeout)
+
+$grpScrSel.Controls.Add((New-StatusLabel 15 130 155 "재개 시 암호 요구"))
+$chkScrSecure = New-Object System.Windows.Forms.CheckBox
+$chkScrSecure.Text = "다시 시작할 때 로그온 화면 표시"; $chkScrSecure.Location = New-Object System.Drawing.Point(175,128); $chkScrSecure.Size = New-Object System.Drawing.Size(350,24); $chkScrSecure.Checked = $false
+$grpScrSel.Controls.Add($chkScrSecure)
+
+function Update-ScrControlsEnabled {
+    $cmbScrTimeout.Enabled = $chkScrActive.Checked
+    $cmbScrType.Enabled    = $chkScrActive.Checked
+}
+$chkScrActive.Add_CheckedChanged({ Update-ScrControlsEnabled })
+Update-ScrControlsEnabled
+
+$grpScrCur = New-Object System.Windows.Forms.GroupBox
+$grpScrCur.Text = "현재 값"; $grpScrCur.Location = New-Object System.Drawing.Point(15,225); $grpScrCur.Size = New-Object System.Drawing.Size(600,125)
+$tScr.Controls.Add($grpScrCur)
+$grpScrCur.Controls.Add((New-StatusLabel 15 20 150 "사용 여부"))
+$lblScrActiveCur  = New-StatusLabel 175 20 405 "-"; $grpScrCur.Controls.Add($lblScrActiveCur)
+$grpScrCur.Controls.Add((New-StatusLabel 15 45 150 "화면 보호기 종류"))
+$lblScrTypeCur    = New-StatusLabel 175 45 405 "-"; $grpScrCur.Controls.Add($lblScrTypeCur)
+$grpScrCur.Controls.Add((New-StatusLabel 15 70 150 "대기 시간"))
+$lblScrTimeoutCur = New-StatusLabel 175 70 405 "-"; $grpScrCur.Controls.Add($lblScrTimeoutCur)
+$grpScrCur.Controls.Add((New-StatusLabel 15 95 150 "재개 시 암호 요구"))
+$lblScrSecureCur  = New-StatusLabel 175 95 405 "-"; $grpScrCur.Controls.Add($lblScrSecureCur)
+
+$lblScrResult = New-StatusLabel 15 360 600 "값을 선택한 뒤 [설정 적용]을 누르세요." $true
+$lblScrResult.ForeColor = $CLR_NEUTRAL
+$tScr.Controls.Add($lblScrResult)
+
+$btnScrApply   = New-ApplyButton 15  395 190 "설정 적용"
+$btnScrRefresh = New-Object System.Windows.Forms.Button; $btnScrRefresh.Text="현재 상태 새로고침"; $btnScrRefresh.Location=New-Object System.Drawing.Point(210,395); $btnScrRefresh.Size=New-Object System.Drawing.Size(190,38)
+$btnScrCpl     = New-Object System.Windows.Forms.Button; $btnScrCpl.Text="설정 보기"; $btnScrCpl.Location=New-Object System.Drawing.Point(405,395); $btnScrCpl.Size=New-Object System.Drawing.Size(190,38)
+$tScr.Controls.Add($btnScrApply); $tScr.Controls.Add($btnScrRefresh); $tScr.Controls.Add($btnScrCpl)
+
+$grpScrLog = New-Object System.Windows.Forms.GroupBox
+$grpScrLog.Text = "실행 로그"; $grpScrLog.Location = New-Object System.Drawing.Point(15,445); $grpScrLog.Size = New-Object System.Drawing.Size(600,150)
+$tScr.Controls.Add($grpScrLog)
+$txtScrLog = New-LogBox 10 20 580 120
+$grpScrLog.Controls.Add($txtScrLog)
+
+function Write-ScrLog($msg, $lvl = "INFO") { Write-Log $txtScrLog $msg $lvl }
+
+if ($ScrTypeOptions.Count -eq 0) {
+    Write-ScrLog "System32 폴더에서 사용 가능한 .scr 화면 보호기 파일을 찾지 못했습니다. 화면 보호기를 활성화할 수 없습니다." "WARN"
+    $chkScrActive.Checked = $false
+    $chkScrActive.Enabled = $false
+    $cmbScrType.Enabled   = $false
+    $btnScrApply.Enabled  = $false
+}
+
+function Update-ScrStatus {
+    $info = Get-ScreenSaverInfo
+    if ($info) {
+        $lblScrActiveCur.Text  = if ($info.Active -eq "1") { "사용" } else { "사용 안 함" }
+        $typeLabel = Get-ScrTypeLabel $info.ScrPath
+        $lblScrTypeCur.Text    = if ($typeLabel) { $typeLabel } else { "확인 불가" }
+        $lblScrTimeoutCur.Text = Format-SecondsLabel $info.Timeout
+        $lblScrSecureCur.Text  = if ($info.Secure -eq "1") { "암호 요구" } else { "암호 요구 안 함" }
+    }
+    else {
+        $lblScrActiveCur.Text = $lblScrTypeCur.Text = $lblScrTimeoutCur.Text = $lblScrSecureCur.Text = "확인 불가"
+    }
+    $lblScrActiveCur.ForeColor = $lblScrTypeCur.ForeColor = $lblScrTimeoutCur.ForeColor = $lblScrSecureCur.ForeColor = $CLR_CURRENT
+    Write-ScrLog "조회: 사용=$($lblScrActiveCur.Text) / 종류=$($lblScrTypeCur.Text) / 대기시간=$($lblScrTimeoutCur.Text) / 암호=$($lblScrSecureCur.Text)"
+    return $info
+}
+
+$btnScrRefresh.Add_Click({ Write-ScrLog "현재 상태를 새로고침합니다..."; Update-ScrStatus | Out-Null })
+
+$btnScrCpl.Add_Click({
+    try { Start-Process "control.exe" "desk.cpl,,1" }
+    catch { Write-ScrLog "제어판 실행 실패: $_" "ERROR" }
+})
+
+$btnScrApply.Add_Click({
+    $btnScrApply.Enabled = $false; $lblScrResult.Text = "설정 적용 중..."; $lblScrResult.ForeColor = [System.Drawing.Color]::DarkOrange; $form.Refresh()
+
+    $activeVal  = if ($chkScrActive.Checked) { "1" } else { "0" }
+    $selType    = $ScrTypeOptions[$cmbScrType.SelectedIndex]
+    $timeoutMin = $ScrTimeoutOptions[$cmbScrTimeout.SelectedIndex].Minutes
+    $timeoutSec = $timeoutMin * 60
+    $secureVal  = if ($chkScrSecure.Checked) { "1" } else { "0" }
+
+    Write-ScrLog "===== 설정 적용 시작 (사용=$activeVal, 종류=$($selType.Label), 대기=$timeoutMin 분, 암호=$secureVal) ====="
+    try {
+        if (-not (Test-Path $SCR_PATH)) { New-Item $SCR_PATH -Force | Out-Null }
+        Set-ItemProperty $SCR_PATH "ScreenSaveActive"    $activeVal    -Type String -ErrorAction Stop
+        Set-ItemProperty $SCR_PATH "ScreenSaveTimeOut"   "$timeoutSec" -Type String -ErrorAction Stop
+        Set-ItemProperty $SCR_PATH "ScreenSaverIsSecure" $secureVal    -Type String -ErrorAction Stop
+        if ($chkScrActive.Checked -and $selType) {
+            Set-ItemProperty $SCR_PATH "SCRNSAVE.EXE" $selType.FullPath -Type String -ErrorAction Stop
+            Write-ScrLog "SCRNSAVE.EXE = $($selType.FullPath) 설정"
+        }
+        else {
+            Write-ScrLog "화면 보호기 사용 안 함 - SCRNSAVE.EXE 값은 변경하지 않음"
+        }
+        Write-ScrLog "레지스트리 설정 완료"
+    }
+    catch { Write-ScrLog "레지스트리 설정 실패: $_" "ERROR" }
+
+    $after  = Update-ScrStatus
+    $typeOk = if ($chkScrActive.Checked -and $selType) { $after -and ($after.ScrPath -eq $selType.FullPath) } else { $true }
+    $ok = $after -and ($after.Active -eq $activeVal) -and $typeOk -and ($after.Timeout -eq $timeoutSec) -and ($after.Secure -eq $secureVal)
+    $lblScrActiveCur.ForeColor = $lblScrTypeCur.ForeColor = $lblScrTimeoutCur.ForeColor = $lblScrSecureCur.ForeColor = if ($ok) { $CLR_SUCCESS } else { $CLR_FAIL }
+    $lblScrResult.Text = if ($ok) { "성공: 화면 보호기 설정이 적용되었습니다." } else { "실패: 설정이 적용되지 않았습니다. 로그를 확인하세요." }
+    $lblScrResult.ForeColor = if ($ok) { $CLR_SUCCESS } else { $CLR_FAIL }
+    Write-ScrLog "===== 설정 적용 종료 ====="
+    $btnScrApply.Enabled = $true
+})
+
+# ============================================================
 # 8. 폼 로드 초기화
 # ============================================================
 $form.Add_Shown({
@@ -1208,6 +1455,7 @@ $form.Add_Shown({
         Write-PcLog "재부팅 후 자동 재시작 태스크를 제거했습니다."
     }
     Write-PwrLog "프로그램 시작. 전원 설정을 조회합니다..."
+    if ($script:PowerPlanFallbackUsed) { Write-PwrLog "전원 계획 자동 조회 실패 - 기본값(Balanced/High performance) 사용" "WARN" }
     Update-PowerStatus
     Write-RegLog "프로그램 시작. Region 설정을 조회합니다..."
     Update-RegionStatus | Out-Null
@@ -1217,6 +1465,8 @@ $form.Add_Shown({
     Update-NicList
     Write-PcLog "프로그램 시작. PC 정보를 조회합니다..."
     Update-PcStatus
+    Write-ScrLog "프로그램 시작. 화면 보호기 설정을 조회합니다..."
+    Update-ScrStatus | Out-Null
 })
 
 [void]$form.ShowDialog()
